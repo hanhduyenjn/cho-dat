@@ -3,8 +3,7 @@ const LEMMATIZER_URL = 'http://localhost:5555/lemmatize';
 const LEMMATIZER_HEALTH = 'http://localhost:5555/health';
 
 // Load vocabulary data
-let vocabData = [];
-let vocabIndex = {}; // Map word -> entry for faster lookup
+let vocabIndex = {};
 let serverReady = false;
 let vocabReady = false;
 
@@ -26,21 +25,17 @@ async function loadVocab() {
   try {
     const url = chrome.runtime.getURL('full_vocabs.json');
     const response = await fetch(url);
-    vocabData = await response.json();
+    const vocabData = await response.json();
 
     console.log('📥 Vocab data fetched:', vocabData.length, 'entries');
 
-    // Build index for faster lookup
     vocabData.forEach(entry => {
       const word = entry.vocab.toLowerCase();
-      if (!vocabIndex[word]) {
-        vocabIndex[word] = entry;
-      }
+      if (!vocabIndex[word]) vocabIndex[word] = entry;
     });
 
     console.log('✓ Vocab index built:', Object.keys(vocabIndex).length, 'unique words');
 
-    // Mark as ready
     vocabReady = true;
 
     // Check if lemmatizer server is available
@@ -82,19 +77,6 @@ async function lemmatize(word) {
   if (vocabIndex[lower]) {
     console.log(`✓ Found exact match: "${lower}"`);
     return lower;
-  }
-
-  // If it's a phrase, try to find it even with variations
-  if (lower.includes(' ')) {
-    console.log(`🔍 Phrase detected, searching in vocab index...`);
-    // Check if phrase exists (case-insensitive exact match)
-    const foundEntry = Object.keys(vocabIndex).find(key =>
-      key.toLowerCase() === lower
-    );
-    if (foundEntry) {
-      console.log(`✓ Found phrase: "${foundEntry}"`);
-      return foundEntry;
-    }
   }
 
   // Try to use Python lemmatizer server
@@ -148,17 +130,69 @@ async function lemmatize(word) {
   return lower;
 }
 
+// Fallback: fetch definition from Free Dictionary API
+async function fetchFromFreeDict(word) {
+  try {
+    const response = await fetch(
+      `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`
+    );
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (!Array.isArray(data) || !data[0]) return null;
+
+    const result = data[0];
+    const meanings = [];
+    for (const meaning of (result.meanings || [])) {
+      for (const def of (meaning.definitions || []).slice(0, 2)) {
+        meanings.push({
+          en: def.definition || '',
+          vi: '',
+          example: def.example || ''
+        });
+      }
+      if (meanings.length >= 3) break;
+    }
+
+    return {
+      vocab: result.word,
+      vocabType: result.meanings?.[0]?.partOfSpeech || 'unknown',
+      pronounce: {
+        uk: result.phonetic || '',
+        us: result.phonetic || '',
+        ukmp3: result.phonetics?.find(p => p.audio)?.audio || '',
+        usmp3: result.phonetics?.find(p => p.audio)?.audio || ''
+      },
+      translate: meanings,
+      source: 'freedict'
+    };
+  } catch (err) {
+    console.warn('Free Dictionary API error:', err.message);
+    return null;
+  }
+}
+
 // Message handler for lookups and flashcard saves
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.type === 'lookup') {
+chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+  if (request.type === 'openSettings') {
+    chrome.tabs.create({ url: chrome.runtime.getURL('settings.html') });
+    return;
+  } else if (request.type === 'lookup') {
     const word = request.word;
 
     // Wait for vocab to be ready, then process
     waitForVocab().then(async () => {
       const lemmatized = await lemmatize(word);
-      const entry = vocabIndex[lemmatized] || null;
+      let entry = vocabIndex[lemmatized] || null;
 
-      console.log(`📝 Lookup: "${word}" → "${lemmatized}" [${entry ? 'FOUND' : 'NOT FOUND'}]`);
+      if (!entry) {
+        console.log(`🌐 Not in local vocab, trying Free Dictionary API for "${lemmatized}"...`);
+        entry = await fetchFromFreeDict(lemmatized);
+        if (!entry && lemmatized !== word.toLowerCase()) {
+          entry = await fetchFromFreeDict(word.toLowerCase());
+        }
+      }
+
+      console.log(`📝 Lookup: "${word}" → "${lemmatized}" [${entry ? (entry.source === 'freedict' ? 'FOUND (web)' : 'FOUND') : 'NOT FOUND'}]`);
 
       sendResponse({
         original: word,
@@ -177,29 +211,46 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
     return true; // Keep channel open for async response
   } else if (request.type === 'saveFlashcard') {
-    try {
-      chrome.storage.local.get(['flashcards'], (result) => {
-        const flashcards = result.flashcards || [];
-        const newCard = {
-          word: request.word || '',
-          pos: request.pos || 'unknown',
-          context: request.context || '',
-          definition: request.definition || '',
-          timestamp: new Date().toISOString()
-        };
+    chrome.storage.local.get(['mochiApiKey', 'mochiDeckId', 'mochiTemplateId'], async (cfg) => {
+      if (!cfg.mochiApiKey || !cfg.mochiDeckId || !cfg.mochiTemplateId) {
+        console.warn('Mochi not configured');
+        sendResponse({ success: false, error: 'Mochi not configured. Open Settings to connect your Mochi account.' });
+        return;
+      }
 
-        flashcards.push(newCard);
-        console.log(`💾 Saving flashcard:`, newCard);
+      const word = request.word || '';
 
-        chrome.storage.local.set({ flashcards }, () => {
-          console.log(`✓ Saved: "${request.word}" (total: ${flashcards.length})`);
-          sendResponse({ success: true, totalCards: flashcards.length });
+      const cardData = {
+        'deck-id': cfg.mochiDeckId,
+        'template-id': cfg.mochiTemplateId,
+        content: '<< Name >>\n\n---\n\nnghĩa tiếng Việt: << Vietnamese >>\n\nnghĩa tiếng Anh: << English dictionary >>\n\nví dụ: << Example >>',
+        fields: { name: { id: 'name', value: word } }
+      };
+
+      try {
+        const res = await fetch('https://app.mochi.cards/api/cards', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Basic ' + btoa(cfg.mochiApiKey + ':')
+          },
+          body: JSON.stringify(cardData)
         });
-      });
-    } catch (err) {
-      console.error('Save error:', err);
-      sendResponse({ success: false, error: err.message });
-    }
+
+        if (res.ok) {
+          const card = await res.json();
+          console.log(`✓ Saved to Mochi: "${word}" (card id: ${card.id})`);
+          sendResponse({ success: true });
+        } else {
+          const text = await res.text();
+          console.error(`Mochi save error ${res.status}:`, text);
+          sendResponse({ success: false, error: `Mochi error ${res.status}` });
+        }
+      } catch (err) {
+        console.error('Mochi fetch error:', err);
+        sendResponse({ success: false, error: err.message });
+      }
+    });
     return true;
   }
 });
